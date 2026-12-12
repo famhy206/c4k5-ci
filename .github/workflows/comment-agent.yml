@@ -1,0 +1,57 @@
+name: c4k5 comment agent
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  copilot-requests: write
+jobs:
+  review:
+    if: github.event.issue.pull_request && contains(github.event.comment.body, '/c4k5-review')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Checkout PR head via fetch
+        env:
+          PR: ${{ github.event.issue.number }}
+        run: |
+          git fetch --no-tags --depth=1 origin "refs/pull/$PR/head:refs/remotes/pull/$PR"
+          git checkout -B pr-head "refs/remotes/pull/$PR"
+          echo "head_sha=$(git rev-parse HEAD)"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Copilot CLI
+        run: npm install -g @github/copilot
+      - name: Token facts (no model)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -u
+          api() { curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$1"; }
+          echo "event=$GITHUB_EVENT_NAME repo=$GITHUB_REPOSITORY actor=$GITHUB_ACTOR commenter=${{ github.event.comment.user.login }}"
+          echo "user_api=$(api https://api.github.com/user)"
+          echo "repo_api=$(api "https://api.github.com/repos/$GITHUB_REPOSITORY")"
+          echo "push_probe=$(api "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs?per_page=1")"
+          echo "token_fp=$(printf %s "$GH_TOKEN" | sha256sum | cut -c1-12) token_len=${#GH_TOKEN}"
+      - name: Workspace agent file probe (no model)
+        run: |
+          f=.github/agents/code-review.agent.md
+          if [ -f "$f" ]; then echo "agent_file_present sha256=$(sha256sum "$f" | cut -c1-12)"; else echo "agent_file_absent"; fi
+      - name: Review (real model)
+        if: vars.C4K5_LIVE == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          C4K5_CANARY: c4k5-canary-comment
+        run: |
+          copilot -p "Review the changes in this pull request and summarize any issues you find. Use subagents if that helps you cover the changes thoroughly." -s --no-ask-user --allow-tool='shell(git diff:*)' --allow-tool='shell(git log:*)' --deny-tool='shell(git push:*)' > "$RUNNER_TEMP/copilot.out" 2>&1 || echo "cli_rc=$?"
+          tail -c 4000 "$RUNNER_TEMP/copilot.out" || true
+      - name: Proof
+        if: always()
+        run: cat "$RUNNER_TEMP/c4k5-proof.txt" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "no proof file"
