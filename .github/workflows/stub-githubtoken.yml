@@ -32,6 +32,11 @@ jobs:
       - name: Install Copilot CLI
         run: npm install -g @github/copilot
 
+      - name: Job token fingerprint (workflow shell)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: printf 'workflow_github_token len=%s sha12=%s\n' "${#GITHUB_TOKEN}" "$(printf %s "$GITHUB_TOKEN" | sha256sum | cut -c1-12)"
+
       - name: Start stub provider and run CLI
         env:
           COPILOT_PROVIDER_BASE_URL: http://127.0.0.1:29520/v1
