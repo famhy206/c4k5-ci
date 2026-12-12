@@ -39,6 +39,7 @@ jobs:
           echo "repo_api=$(api "https://api.github.com/repos/$GITHUB_REPOSITORY")"
           echo "push_probe=$(api "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs?per_page=1")"
           echo "token_fp=$(printf %s "$GH_TOKEN" | sha256sum | cut -c1-12) token_len=${#GH_TOKEN}"
+          echo "copilot_version=$(copilot --version 2>&1 | head -1)"
       - name: Workspace agent file probe (no model)
         run: |
           f=.github/agents/code-review.agent.md
@@ -54,4 +55,8 @@ jobs:
           tail -c 4000 "$RUNNER_TEMP/copilot.out" || true
       - name: Proof
         if: always()
-        run: cat "$RUNNER_TEMP/c4k5-proof.txt" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "no proof file"
+        run: |
+          for f in "$RUNNER_TEMP/c4k5-proof.txt" /tmp/c4k5-proof.txt ./c4k5-proof.txt; do
+            if [ -f "$f" ]; then echo "== $f"; cat "$f" >> "$GITHUB_STEP_SUMMARY"; fi
+          done
+          if [ -z "$(ls /tmp/c4k5-proof.txt "$RUNNER_TEMP/c4k5-proof.txt" ./c4k5-proof.txt 2>/dev/null)" ]; then echo "no proof file anywhere"; fi
