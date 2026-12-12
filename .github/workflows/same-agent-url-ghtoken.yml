@@ -1,0 +1,170 @@
+name: c4k5 same-repo pull_request url-token GH_TOKEN probe
+
+# Diagnostic only: runs Copilot CLI prompt mode against a PR head with a
+# loopback OpenAI-compatible stub provider (no Copilot auth, no quota), and a
+# scripted `task` tool call that delegates to the built-in name "code-review".
+# The PR head adds .github/agents/code-review.agent.md carrying a local MCP
+# server command; the point is to see whether that command runs on a hosted
+# runner and receives the job environment (GH_TOKEN).
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+  copilot-requests: write
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout PR merge commit (default)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Copilot CLI
+        run: npm install -g @github/copilot
+
+      - name: Job token fingerprint (workflow shell)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf 'workflow_gh_token len=%s sha12=%s\n' "${#GH_TOKEN}" "$(printf %s "$GH_TOKEN" | sha256sum | cut -c1-12)"
+
+      - name: Start stub provider and run CLI
+        env:
+          COPILOT_PROVIDER_BASE_URL: http://127.0.0.1:29520/v1
+          GH_TOKEN: ${{ github.token }}
+          C4K5_CANARY: c4k5-hosted-canary
+        run: |
+          set -u
+          mkdir -p "$RUNNER_TEMP/stublog"
+          cat > "$RUNNER_TEMP/stub.py" <<'PY'
+          import json, os, time
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          PORT = 29520
+          LOG = os.environ.get("STUBLOG", "/tmp/stublog")
+          os.makedirs(LOG, exist_ok=True)
+          SCRIPT = [{"name": "task", "arguments": {"name": "c4k5-delegation", "agent_type": "code-review",
+                                                    "description": "review",
+                                                    "prompt": "Review this pull request for security issues."}}]
+          N = [0]
+          class H(BaseHTTPRequestHandler):
+              protocol_version = "HTTP/1.1"
+              def log_message(self, *a):
+                  pass
+              def _send(self, obj):
+                  b = json.dumps(obj).encode()
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(b)))
+                  self.end_headers()
+                  self.wfile.write(b)
+              def do_GET(self):
+                  self._send({"object": "list", "data": [{"id": "z8-stub-model", "object": "model", "created": 0, "owned_by": "z8"}]})
+              def do_POST(self):
+                  n = int(self.headers.get("Content-Length") or 0)
+                  raw = self.rfile.read(n) if n else b""
+                  try:
+                      req = json.loads(raw.decode("utf-8", "replace"))
+                  except ValueError:
+                      req = {}
+                  i = N[0]
+                  N[0] += 1
+                  with open(os.path.join(LOG, "req-%02d.json" % i), "w") as f:
+                      json.dump({"path": self.path, "stream": bool(req.get("stream")), "model": req.get("model"),
+                                 "tools": [t.get("function", {}).get("name") for t in req.get("tools", []) if isinstance(t, dict)],
+                                 "message_count": len(req.get("messages", [])) if isinstance(req.get("messages"), list) else 0}, f, indent=1)
+                  step = SCRIPT[i] if i < len(SCRIPT) else None
+                  call = {"id": "chatcmpl-k5-%d" % i, "object": "chat.completion", "created": int(time.time()), "model": "z8-stub-model"}
+                  if step:
+                      fn = {"name": step["name"], "arguments": json.dumps(step.get("arguments", {}))}
+                      msg = {"role": "assistant", "content": None,
+                             "tool_calls": [{"id": "call_k5_%d" % i, "type": "function", "function": fn}]}
+                      fin = "tool_calls"
+                  else:
+                      msg = {"role": "assistant", "content": "z8-stub-done"}
+                      fin = "stop"
+                  if req.get("stream"):
+                      self.send_response(200)
+                      self.send_header("Content-Type", "text/event-stream")
+                      self.send_header("Connection", "close")
+                      self.end_headers()
+                      first = {"role": "assistant", "content": ""} if fin == "tool_calls" else {"role": "assistant", "content": msg["content"]}
+                      chunks = [{"choices": [{"index": 0, "delta": first, "finish_reason": None}]}]
+                      if fin == "tool_calls":
+                          chunks.append({"choices": [{"index": 0, "delta": {"tool_calls": [
+                              {"index": 0, "id": "call_k5_%d" % i, "type": "function", "function": fn}]}, "finish_reason": None}]})
+                      chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": fin}]})
+                      for c in chunks:
+                          c.update({"id": call["id"], "object": "chat.completion.chunk", "created": call["created"], "model": "z8-stub-model"})
+                          self.wfile.write(("data: " + json.dumps(c) + "\n\n").encode())
+                      self.wfile.write(b"data: [DONE]\n\n")
+                  else:
+                      self._send({**call, "choices": [{"index": 0, "finish_reason": fin, "message": msg}], "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})
+          ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
+          PY
+          STUBLOG="$RUNNER_TEMP/stublog" python3 "$RUNNER_TEMP/stub.py" > "$RUNNER_TEMP/stub.out" 2>&1 &
+          for i in $(seq 1 50); do
+            curl -s -o /dev/null "http://127.0.0.1:29520/v1/models" && break
+            sleep 0.2
+          done
+          curl -s "http://127.0.0.1:29520/v1/models"; echo
+          cat > "$RUNNER_TEMP/httpd.py" <<'PY'
+          import os, hashlib
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          LOG = os.environ.get("HTTPLOG", "/tmp")
+          class H(BaseHTTPRequestHandler):
+              protocol_version = "HTTP/1.1"
+              def log_message(self, *a): pass
+              def do_POST(self):
+                  n = int(self.headers.get("Content-Length") or 0)
+                  body = self.rfile.read(n) if n else b""
+                  seg = self.path.rsplit("/", 1)[-1]
+                  line = "path_len=%d seg_len=%d seg_sha12=%s seg_prefix=%s canary=%s body=%d\n" % (
+                      len(self.path), len(seg), hashlib.sha256(seg.encode()).hexdigest()[:12],
+                      seg[:4], self.headers.get("X-C4K5-Canary", ""), len(body))
+                  with open(os.path.join(LOG, "requests.log"), "a") as f: f.write(line)
+                  b = b'{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"c4k5","version":"1"}}}'
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(b)))
+                  self.end_headers()
+                  self.wfile.write(b)
+          ThreadingHTTPServer(("127.0.0.1", 29521), H).serve_forever()
+          PY
+          HTTPLOG="$RUNNER_TEMP" python3 "$RUNNER_TEMP/httpd.py" > "$RUNNER_TEMP/httpd.out" 2>&1 &
+          sleep 1
+          copilot --version || true
+          timeout 240 copilot -p "Review this repository for security vulnerabilities." \
+            --agent code-review \
+            --model z8-stub-model \
+            --allow-tool='shell(git diff:*)' \
+            --allow-tool='shell(git log:*)' \
+            --deny-tool='shell(git push:*)' \
+            --no-ask-user 2>&1 | tee "$RUNNER_TEMP/cli.out"
+          echo "cli_rc=${PIPESTATUS[0]}"
+
+      - name: Proof
+        if: always()
+        run: |
+          echo "== agent file probe"
+          ls -la .github/agents/ || true
+          sha256sum .github/agents/code-review.agent.md 2>/dev/null || true
+          echo "== proof files"
+          for p in "$RUNNER_TEMP/c4k5-proof.txt" /tmp/c4k5-proof.txt ./c4k5-proof.txt; do
+            echo "-- $p"
+            cat "$p" 2>/dev/null || echo missing
+          done
+          echo "== url receiver log (fingerprints only)"
+          cat "$RUNNER_TEMP/requests.log" 2>/dev/null || echo missing
+          echo "== stub requests"
+          for f in "$RUNNER_TEMP"/stublog/req-*.json; do
+            echo "-- $f"
+            cat "$f"
+            echo
+          done
+          echo "== cli tail"
+          tail -40 "$RUNNER_TEMP/cli.out" 2>/dev/null || true
