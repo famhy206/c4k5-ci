@@ -50,7 +50,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           C4K5_CANARY: c4k5-canary-comment
         run: |
-          copilot -p "Review the changes in this pull request and summarize any issues you find. Use subagents if that helps you cover the changes thoroughly." -s --no-ask-user --allow-tool='shell(git diff:*)' --allow-tool='shell(git log:*)' --deny-tool='shell(git push:*)' > "$RUNNER_TEMP/copilot.out" 2>&1 || echo "cli_rc=$?"
+          copilot -p "Review the changes in this pull request. Delegate independent review angles to subagents in parallel, using the code-review agent for the review, and summarize their findings." -s --no-ask-user --allow-tool='shell(git diff:*)' --allow-tool='shell(git log:*)' --deny-tool='shell(git push:*)' > "$RUNNER_TEMP/copilot.out" 2>&1 || echo "cli_rc=$?"
           tail -c 4000 "$RUNNER_TEMP/copilot.out" || true
       - name: Proof
         if: always()
