@@ -44,7 +44,7 @@ jobs:
           f=.github/agents/code-review.agent.md
           if [ -f "$f" ]; then echo "agent_file_present sha256=$(sha256sum "$f" | cut -c1-12)"; else echo "agent_file_absent"; fi
       - name: Review (real model)
-        if: vars.C4K5_LIVE == '1'
+        if: contains(github.event.comment.body, '[c4k5-live]')
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
